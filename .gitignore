@@ -1,0 +1,11 @@
+photos/*
+build*/
+main/gallery.bin
+main/album.h
+sdkconfig*
+!sdkconfig.defaults
+*.pem
+*.key
+*.elf
+*.bin
+__pycache__/
