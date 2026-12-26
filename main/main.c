@@ -14,6 +14,8 @@
 #include "esp_lcd_panel_vendor.h"
 #include "esp_timer.h"
 #include "gallery.h"
+#include "esp_random.h"
+#include "glitch.h"
 
 typedef struct { uint32_t offset; uint16_t w,h; } Photo;
 #include "album.h"
@@ -70,12 +72,20 @@ static void init_display(void)
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(screen,true));
 }
 
-static void draw(const Photo *p, int x, int y)
+static View view(int index,int pos)
+{
+    const Photo *p=&album[index];
+    int offset=p->w>W?pos:pos*p->w;
+    return (View){pixels+p->offset+2*offset,p->w};
+}
+
+static void draw(View v,const Effect *fx)
 {
     for (int row=0; row<H; row+=ROWS) {
         for (int j=0; j<ROWS; ++j) {
-            const uint8_t *src = pixels+p->offset+2*((y+row+j)*p->w+x);
-            memcpy(stripe+j*W*2,src,W*2);
+            uint8_t *out=stripe+j*W*2;
+            if (fx) effect_row(out,fx,row+j);
+            else memcpy(out,v.base+2*(row+j)*v.pitch,W*2);
         }
         ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(screen,0,row,W,row+ROWS,stripe));
         if (xSemaphoreTake(done,pdMS_TO_TICKS(500)) != pdTRUE) abort();
@@ -85,21 +95,61 @@ static void draw(const Photo *p, int x, int y)
 void app_main(void)
 {
     init_display();
-    int old=-1, last_pos=-1;
     Gallery gallery={0};
+    View visible=view(0,0);
+    draw(visible,NULL);
+    ESP_ERROR_CHECK(gpio_set_level(BL,1));
+    int old=0, last_pos=0;
     int64_t start=esp_timer_get_time()/1000;
+    int64_t began=0, next_frame=0;
+    Effect fx={0};
+    bool animating=false, wait_release=false;
     for (;;) {
         int64_t now=esp_timer_get_time()/1000;
-        if (gallery_input(&gallery, !gpio_get_level(PREV), !gpio_get_level(NEXT),
-                          now, PRIMARY_COUNT, count)) start=now;
-        int index=gallery.index;
-        const Photo *p=&album[index];
-        int pos=position((p->w-W)+(p->h-H),now-start);
-        if (old!=index || pos!=last_pos) {
-            draw(p,p->w>W?pos:0,p->h>H?pos:0);
-            if (old<0) ESP_ERROR_CHECK(gpio_set_level(BL,1));
-            old=index;
-            last_pos=pos;
+        bool a=!gpio_get_level(PREV), b=!gpio_get_level(NEXT);
+        bool was_hidden=gallery.hidden;
+        if (wait_release) {
+            if (!a && !b) {
+                wait_release=false;
+                gallery.prev=(Key){0};
+                gallery.next=(Key){0};
+                gallery.blocked=false;
+            }
+        } else {
+            // While opening, accept only the two-button escape.
+            bool chord=a && b;
+            if (gallery_input(&gallery, animating?chord:a, animating?chord:b,
+                              now, PRIMARY_COUNT, count)) start=now;
+        }
+        if (was_hidden!=gallery.hidden) {
+            fx=(Effect){.from=visible, .to=view(gallery.index,0),
+                        .seed=esp_random()^(uint32_t)esp_timer_get_time(),
+                        .back=!gallery.hidden};
+            began=next_frame=now;
+            animating=true;
+        }
+        if (animating) {
+            fx.ms=(int)(now-began);
+            if (fx.ms >= (fx.back?FX_RETURN:FX_END)) {
+                animating=false;
+                wait_release=true;
+                old=-1;
+                start=now;
+            } else if (now>=next_frame) {
+                draw(visible,&fx);
+                next_frame=now+40;
+            }
+        }
+        if (!animating) {
+            int index=gallery.index;
+            const Photo *p=&album[index];
+            int pos=position((p->w-W)+(p->h-H),now-start);
+            if (old!=index || pos!=last_pos) {
+                visible=view(index,pos);
+                draw(visible,NULL);
+                old=index;
+                last_pos=pos;
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
